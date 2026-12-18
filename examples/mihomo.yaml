@@ -1,0 +1,6 @@
+dns:
+  enable: true
+  nameserver:
+    - 192.0.2.53
+rules:
+  - MATCH,DIRECT
