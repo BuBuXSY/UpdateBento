@@ -77,12 +77,56 @@ def summarize(name, release, installed, config):
     }
 
 
+def compare_reports(current, prior):
+    """Compare compatible reports without copying historical user data into output."""
+    status_values = {"update_available", "up_to_date", "ahead", "unknown"}
+    if (not isinstance(prior, dict) or type(prior.get("schema_version")) is not int
+            or prior["schema_version"] != 1 or prior.get("upstream") != current["upstream"]
+            or not isinstance(prior.get("installed"), str)
+            or not isinstance(prior.get("latest"), str) or version(prior["latest"]) is None
+            or not isinstance(prior.get("status"), str) or prior["status"] not in status_values
+            or not isinstance(prior.get("review_hints"), list)):
+        raise ValueError("baseline must be a version 1 report for the selected upstream")
+
+    def keyed(report):
+        areas = {}
+        for hint in report["review_hints"]:
+            if (not isinstance(hint, dict) or not isinstance(hint.get("area"), str)
+                    or hint["area"] not in CHECKS or hint["area"] in areas):
+                raise ValueError("baseline contains unknown or duplicate review areas")
+            area = hint["area"]
+            keys = hint.get("present_config_keys")
+            if keys is not None and (
+                not isinstance(keys, list) or any(not isinstance(key, str) or key not in CHECKS[area][0]
+                                                  for key in keys)
+            ):
+                raise ValueError("baseline contains invalid review keys")
+            areas[area] = None if keys is None else frozenset(keys)
+        return areas
+
+    old, new = keyed(prior), keyed(current)
+    new_release = version(current["latest"]) > version(prior["latest"])
+    upstream_rewind = version(current["latest"]) < version(prior["latest"])
+    return {
+        "changed": any(current[key] != prior[key] for key in ("installed", "latest", "status")) or old != new,
+        "latest_tag_changed": current["latest"] != prior["latest"],
+        "newer_release": new_release,
+        "upstream_version_decreased": upstream_rewind,
+        "installed_changed": current["installed"] != prior["installed"],
+        "status_changed": current["status"] != prior["status"],
+        "review_areas_added": sorted(new.keys() - old.keys()),
+        "review_areas_removed": sorted(old.keys() - new.keys()),
+        "review_key_matches_changed": sorted(area for area in new.keys() & old.keys() if new[area] != old[area]),
+    }
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("upstream", choices=UPSTREAM)
     parser.add_argument("--installed", required=True, help="local release tag e.g. v1.19.00")
     parser.add_argument("--config", help="optional local YAML; only key names are inspected")
     parser.add_argument("--fixture", help="offline release JSON, shaped like GitHub Releases API")
+    parser.add_argument("--baseline", help="compare to a previously saved JSON report from the same upstream")
     args = parser.parse_args(argv)
     try:
         config = None
@@ -93,9 +137,12 @@ def main(argv=None):
                 raise ValueError("config exceeds size limit")
             config = content.decode("utf-8")
         result = summarize(args.upstream, lookup(args.upstream, args.fixture), args.installed, config)
+        if args.baseline:
+            with open(args.baseline, "rb") as file:
+                result["comparison"] = compare_reports(result, read_json(file))
         print(json.dumps(result, ensure_ascii=False, indent=2))
         return 0
-    except (OSError, ValueError) as exc:
+    except (OSError, ValueError, RecursionError) as exc:
         # Do not include release text, config values, or URLs from a proxy.
         if isinstance(exc, urllib.error.HTTPError):
             print(f"UpdateBento: GitHub HTTP {exc.code}; use an offline fixture if unavailable", file=sys.stderr)
